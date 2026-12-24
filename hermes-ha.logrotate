@@ -1,0 +1,7 @@
+/var/log/hermes-ha.log {
+    weekly
+    rotate 8
+    compress
+    missingok
+    notifempty
+}

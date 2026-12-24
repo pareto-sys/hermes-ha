@@ -1,0 +1,8 @@
+[Unit]
+Description=Hermes HA : copie du principal vers le secours
+After=pve-cluster.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hermes-ha synchro
+TimeoutStartSec=90min

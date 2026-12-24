@@ -1,0 +1,19 @@
+# /etc/hermes-ha.conf — identique sur les deux noeuds
+PRINCIPAL_ID=101
+PRINCIPAL_NOEUD=pve-a
+PRINCIPAL_SSH=10.0.0.11          # adresse du noeud sur le reseau du cluster
+PRINCIPAL_ADMIN=10.0.10.11       # son adresse sur un second reseau (second ping avant de le declarer mort) ; a defaut, la meme
+SECOURS_ID=201
+SECOURS_NOEUD=pve-b
+SECOURS_SSH=10.0.0.12
+IP_SERVICE=10.0.10.50            # adresse du service, la meme sur les deux conteneurs
+PORT=9119
+PONT=vmbr0                       # pont Proxmox qui porte IP_SERVICE
+SEUIL_ALERTE=2                   # minutes sans reponse avant l'alerte
+SEUIL_BASCULE=5                  # minutes sans reponse avant la bascule automatique
+
+# Facultatif : sonde d'un autre service que Hermes (valeurs par defaut ci-dessous)
+#SONDE_CHEMIN=/api/status
+#SONDE_MOTIF='"gateway_running": ?true'    # expression grep -E attendue ; SONDE_MOTIF='' = le code 200 suffit
+#SONDE_MOTIF_ESSAI='"version"'             # idem pendant « hermes-ha essai » (secours demarre sans reseau)
+#SERVICE=hermes-gateway                    # unite systemd affichee par « hermes-ha essai »

@@ -1,0 +1,9 @@
+[Unit]
+Description=Hermes HA : copie du principal vers le secours
+
+[Timer]
+OnCalendar=*:10,40
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

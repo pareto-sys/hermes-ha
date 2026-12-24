@@ -1,0 +1,8 @@
+[Unit]
+Description=Hermes HA : surveillance (noeud du secours) ou garde (noeud du principal)
+After=pve-cluster.service corosync.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hermes-ha tic
+TimeoutStartSec=45min

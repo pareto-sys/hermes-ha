@@ -1,0 +1,480 @@
+#!/bin/bash
+# hermes-ha — Hermes en principal + secours, bascule automatique.
+# Meme script sur les deux noeuds (noeud du principal et noeud du secours), config /etc/hermes-ha.conf.
+# Doc : README.md.
+#
+#   hermes-ha etat                 resume lisible
+#   hermes-ha tic                  passage de la minuterie (surveillance sur le noeud du secours, garde sur l'autre)
+#   hermes-ha synchro              copie principal -> secours (noeud du secours)
+#   hermes-ha bascule              bascule voulue principal -> secours, sans perte (noeud du secours)
+#   hermes-ha retour               retour secours -> principal, sans perte (noeud du secours)
+#   hermes-ha pause <minutes>      suspend la bascule automatique (maintenance de Hermes) ; hermes-ha reprise
+#   hermes-ha essai                demarre le secours SANS reseau, controle Hermes en local, l'arrete
+#
+# Essais sans rien casser : HERMES_HA_SIMULER=muet|mort (fausse la sonde / l'etat du noeud principal),
+#                           HERMES_HA_A_BLANC=1 (decide et journalise, n'agit pas).
+set -u
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C LC_ALL=C
+
+CONF=${HERMES_HA_CONF:-/etc/hermes-ha.conf}
+[ -r "$CONF" ] || { echo "hermes-ha : configuration absente ($CONF)" >&2; exit 2; }
+# shellcheck disable=SC1090
+. "$CONF"
+for v in PRINCIPAL_ID PRINCIPAL_NOEUD PRINCIPAL_SSH PRINCIPAL_ADMIN SECOURS_ID SECOURS_NOEUD SECOURS_SSH \
+         IP_SERVICE PORT PONT SEUIL_ALERTE SEUIL_BASCULE; do
+  [ -n "${!v:-}" ] || { echo "hermes-ha : $v manque dans $CONF" >&2; exit 2; }
+done
+
+D=${HERMES_HA_D:-/var/lib/hermes-ha}   # etat local, lu par Zabbix (agent sous l'utilisateur zabbix)
+P=/etc/pve/hermes-ha            # etat partage par le cluster (pmxcfs : ecriture seulement avec le quorum)
+LOG=${HERMES_HA_LOG:-/var/log/hermes-ha.log}
+VERROU=/run/lock/hermes-ha.lock
+SRC=/run/hermes-ha/src          # point de montage de l'instantane du principal
+SNAP=ha-sync-$PRINCIPAL_ID      # instantane LVM de la synchro (ephemere)
+SURETE=ha-avant-retour-$PRINCIPAL_ID   # instantane garde avant qu'un retour n'ecrase le principal
+MOI=$(hostname)
+SIMULER=${HERMES_HA_SIMULER:-}
+A_BLANC=${HERMES_HA_A_BLANC:-0}
+# Sonde : reglable dans la configuration pour surveiller un autre service que Hermes
+SONDE_CHEMIN=${SONDE_CHEMIN:-/api/status}
+SONDE_MOTIF=${SONDE_MOTIF-'"gateway_running": ?true'}      # grep -E attendu dans la reponse ; vide = le code 200 suffit
+SONDE_MOTIF_ESSAI=${SONDE_MOTIF_ESSAI-'"version"'}          # idem pendant « essai » (secours demarre sans reseau)
+SERVICE=${SERVICE:-hermes-gateway}                          # unite systemd affichee par « essai »
+SSHO="-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+
+mkdir -p "$D" /run/hermes-ha && chmod 755 "$D"
+MARQUE=/run/hermes-ha/synchro-en-cours
+BLOCAGE=$D/blocage           # pose apres une bascule ratee : plus de bascule automatique pendant 6 h
+
+log() { echo "$(date -u '+%F %T') [$MOI] $*" >> "$LOG"; [ -t 2 ] && echo "$*" >&2; return 0; }
+mourir() { log "ERREUR : $*"; echo "hermes-ha : $*" >&2; exit 1; }
+
+# --- etat (fichiers lus par Zabbix) ---------------------------------------------------------------
+# 0 principal OK | 1 principal muet (avant bascule) | 2 secours actif | 3 bascule bloquee | 4 secours actif mais KO | 5 pause
+ecrire_etat() {  # $1 code, $2 message
+  local avant; avant="$(cat "$D/etat" 2>/dev/null) $(cat "$D/message" 2>/dev/null)"
+  printf '%s\n' "$1" > "$D/etat.tmp" && mv -f "$D/etat.tmp" "$D/etat"
+  printf '%s\n' "$2" > "$D/message.tmp" && mv -f "$D/message.tmp" "$D/message"
+  chmod 644 "$D/etat" "$D/message"
+  [ "$avant" = "$1 $2" ] || log "etat $1 : $2"
+}
+actif() { cat "$P/actif" 2>/dev/null | tr -cd '0-9'; }
+poser_actif() {  # ecrit dans pmxcfs : echoue sans quorum, et c'est voulu
+  mkdir -p "$P" 2>/dev/null
+  printf '%s\n' "$1" > "$P/actif" 2>/dev/null || return 1
+  [ "$(actif)" = "$1" ]
+}
+quorum() { pvecm status 2>/dev/null | grep -q '^Quorate:[[:space:]]*Yes'; }
+en_pause() { local t; t=$(cat "$P/pause" 2>/dev/null | tr -cd '0-9'); [ -n "$t" ] && [ "$(date +%s)" -lt "$t" ]; }
+ct_etat() { pct status "$1" 2>/dev/null | awk '{print $2}'; }   # running | stopped | (vide = pas sur ce noeud)
+
+# Hermes repond-il sur l'adresse de service ? (3 tentatives de 8 s)
+sonde() {
+  [ "$SIMULER" = muet ] || [ "$SIMULER" = mort ] && return 1
+  local i f code; f=$(mktemp)
+  for i in 1 2 3; do
+    code=$(curl -s -m 8 -o "$f" -w '%{http_code}' "http://$IP_SERVICE:$PORT$SONDE_CHEMIN" 2>/dev/null)
+    if [ "$code" = 200 ] && { [ -z "$SONDE_MOTIF" ] || grep -Eq -- "$SONDE_MOTIF" "$f"; }; then rm -f "$f"; return 0; fi
+    [ "$i" = 3 ] || sleep 4
+  done
+  rm -f "$f"; return 1
+}
+# Le service repond-il dans le conteneur, sur 127.0.0.1 ?  $1 VMID local, $2 motif attendu (vide = le code 200 suffit), $3 delai
+sonde_locale() {
+  local r
+  r=$(timeout "${3:-30}" pct exec "$1" -- curl -s -m 8 -w '\n%{http_code}' "http://127.0.0.1:$PORT$SONDE_CHEMIN" 2>/dev/null)
+  [ "${r##*$'\n'}" = 200 ] || return 1
+  [ -z "$2" ] || printf '%s\n' "${r%$'\n'*}" | grep -Eq -- "$2"
+}
+attendre_sonde() {  # $1 secondes max
+  local fin=$(( $(date +%s) + $1 ))
+  while [ "$(date +%s)" -lt "$fin" ]; do SIMULER='' sonde && return 0; sleep 5; done
+  return 1
+}
+# Quelqu'un repond-il en ARP pour l'adresse de service ? (le ping peut etre filtre, l'ARP non)
+arp_vivant() {
+  ip neigh flush to "$IP_SERVICE" dev "$PONT" 2>/dev/null
+  ping -c 2 -W 1 -I "$PONT" "$IP_SERVICE" >/dev/null 2>&1
+  ip neigh show to "$IP_SERVICE" dev "$PONT" 2>/dev/null | grep -q lladdr
+}
+ssh_p() { timeout "${DELAI:-120}" ssh $SSHO "root@$PRINCIPAL_SSH" "$@"; }
+distant() { ssh_p "HERMES_HA_SIMULER='$SIMULER' HERMES_HA_CONF='$CONF' /usr/local/sbin/hermes-ha $*"; }   # sous-commande interne sur le noeud principal
+noeud_en_ligne() {  # $1 nom du noeud, d'apres corosync
+  python3 -c '
+import json,sys
+m=json.load(open("/etc/pve/.members"))
+sys.exit(0 if m.get("nodelist",{}).get(sys.argv[1],{}).get("online")==1 else 1)' "$1" 2>/dev/null
+}
+liberer_secours() {  # un montage laisse par une synchro interrompue verrouille le CT
+  if pct config "$SECOURS_ID" 2>/dev/null | grep -q '^lock: mounted'; then
+    pct unmount "$SECOURS_ID" >/dev/null 2>&1 || pct unlock "$SECOURS_ID" >/dev/null 2>&1
+    log "secours : verrou de montage retire"
+  fi
+}
+demarrer_secours() {  # jusqu'a 5 min (une sauvegarde en cours verrouille le CT)
+  local n=0
+  liberer_secours
+  while [ "$n" -lt 30 ]; do
+    [ "$(ct_etat "$SECOURS_ID")" = running ] && return 0
+    pct start "$SECOURS_ID" >> "$LOG" 2>&1 9>&- && return 0
+    sleep 10; n=$((n+1))
+  done
+  return 1
+}
+arreter_ct() {  # $1 VMID local ; arret propre puis force
+  [ "$(ct_etat "$1")" = stopped ] && return 0
+  pct shutdown "$1" --forceStop 1 --timeout 90 >> "$LOG" 2>&1
+  [ "$(ct_etat "$1")" = stopped ] && return 0
+  pct stop "$1" >> "$LOG" 2>&1
+  [ "$(ct_etat "$1")" = stopped ]
+}
+RSYNC() { timeout "${RSYNC_DELAI:-3000}" ionice -c3 nice -n 10 rsync -aHAX --numeric-ids --exclude=/lost+found -e "ssh $SSHO" "$@"; }
+
+# ==================================================================================================
+# Sous-commandes internes, executees sur le NOEUD DU PRINCIPAL (appelees par ssh depuis l'autre noeud)
+# ==================================================================================================
+lv_principal() {  # /dev/<vg>/<lv> du rootfs du principal
+  local vol; vol=$(pct config "$PRINCIPAL_ID" | awk '/^rootfs:/{print $2}' | cut -d, -f1)
+  pvesm path "$vol" 2>/dev/null
+}
+i_statut() {  # une ligne cle=valeur
+  local ct sl=ko up q=non
+  ct=$(ct_etat "$PRINCIPAL_ID"); [ -n "$ct" ] || ct=absent
+  if [ "$ct" = running ] && [ "$SIMULER" != muet ]; then
+    sonde_locale "$PRINCIPAL_ID" "$SONDE_MOTIF" && sl=ok
+  fi
+  up=$(cut -d. -f1 /proc/uptime); quorum && q=oui
+  echo "ct=$ct sonde_locale=$sl uptime=$up quorum=$q actif=$(actif)"
+}
+i_snap_off() {
+  mountpoint -q "$SRC" && umount "$SRC"
+  local dev vg; dev=$(lv_principal); vg=$(basename "$(dirname "$dev")")
+  [ -e "/dev/$vg/$SNAP" ] || lvs "$vg/$SNAP" >/dev/null 2>&1 || return 0
+  lvremove -f "$vg/$SNAP" >/dev/null 2>&1
+}
+i_snap_on() {  # instantane coherent du principal en marche, monte en lecture seule sur $SRC
+  local dev vg lv; dev=$(lv_principal); [ -b "$dev" ] || { echo "volume du principal introuvable" >&2; return 1; }
+  vg=$(basename "$(dirname "$dev")"); lv=$(basename "$dev")
+  i_snap_off
+  # meme methode que vzdump en mode snapshot : vidage des ecritures du conteneur, instantane, montage ro,noload
+  # (sans noload, ext4 refuse un instantane pris a chaud : « Orphan file not empty on read-only fs »)
+  local pid; pid=$(lxc-info -n "$PRINCIPAL_ID" -p -H 2>/dev/null)
+  [ -n "$pid" ] && timeout 60 sync -f "/proc/$pid/root/" 2>/dev/null
+  lvcreate -s -kn -n "$SNAP" "$vg/$lv" >/dev/null 2>&1 || { echo "lvcreate refuse" >&2; return 1; }
+  lvchange -ay -K "$vg/$SNAP" >/dev/null 2>&1
+  mkdir -p "$SRC"
+  mount -o ro,noload "/dev/$vg/$SNAP" "$SRC" || { lvremove -f "$vg/$SNAP" >/dev/null 2>&1; return 1; }
+  echo "$SRC"
+}
+i_mont_on()  { pct mount "$PRINCIPAL_ID" >/dev/null && echo "/var/lib/lxc/$PRINCIPAL_ID/rootfs"; }
+i_mont_off() { pct unmount "$PRINCIPAL_ID" >/dev/null 2>&1; return 0; }
+i_arret()    { arreter_ct "$PRINCIPAL_ID"; }
+i_demarre()  { [ "$(ct_etat "$PRINCIPAL_ID")" = running ] || pct start "$PRINCIPAL_ID" 9>&-; }
+i_surete() {  # garde l'etat du principal avant qu'un retour ne l'ecrase (un seul exemplaire)
+  local dev vg lv; dev=$(lv_principal); vg=$(basename "$(dirname "$dev")"); lv=$(basename "$dev")
+  lvs "$vg/$SURETE" >/dev/null 2>&1 && lvremove -f "$vg/$SURETE" >/dev/null 2>&1
+  lvcreate -s -n "$SURETE" "$vg/$lv" >/dev/null && touch "$D/surete" && echo "$vg/$SURETE"
+}
+menage_surete() {  # l'instantane de surete d'un retour est supprime apres 7 jours
+  [ -e "$D/surete" ] || return 0
+  [ $(( $(date +%s) - $(stat -c %Y "$D/surete") )) -gt 604800 ] || return 0
+  local dev vg; dev=$(lv_principal); [ -n "$dev" ] || return 0; vg=$(basename "$(dirname "$dev")")
+  lvremove -f "$vg/$SURETE" >/dev/null 2>&1; rm -f "$D/surete"; log "instantane de surete $vg/$SURETE supprime (plus de 7 jours)"
+}
+
+# ==================================================================================================
+# Garde : sur le noeud du principal. Le principal ne tourne jamais quand le secours a la main.
+# ==================================================================================================
+garde() {
+  touch "$D/battement"; chmod 644 "$D/battement"
+  local a; a=$(actif)
+  if [ "$a" = "$SECOURS_ID" ] && [ "$(ct_etat "$PRINCIPAL_ID")" = running ]; then
+    log "GARDE : le secours a la main (actif=$a) et CT$PRINCIPAL_ID tourne ici -> arret"
+    [ "$A_BLANC" = 1 ] || arreter_ct "$PRINCIPAL_ID"
+    log "GARDE : CT$PRINCIPAL_ID $(ct_etat "$PRINCIPAL_ID")"
+  fi
+  menage_surete
+  return 0
+}
+
+# ==================================================================================================
+# Synchro principal -> secours (noeud du secours)
+# ==================================================================================================
+synchro() {
+  [ "$MOI" = "$SECOURS_NOEUD" ] || mourir "la synchro se lance sur $SECOURS_NOEUD"
+  exec 9>"$VERROU"; flock -n 9 || { log "synchro : une operation est en cours, passe"; return 0; }
+  [ "$(actif)" = "$PRINCIPAL_ID" ] || { log "synchro : le secours a la main, pas de copie"; return 0; }
+  [ "$(ct_etat "$SECOURS_ID")" = stopped ] || { log "synchro : CT$SECOURS_ID n'est pas a l'arret, passe"; return 0; }
+  pgrep -x vzdump >/dev/null && { log "synchro : sauvegarde vzdump en cours ici, reportee"; return 0; }
+  local st t0 src dst rc
+  st=$(DELAI=60 distant _statut 2>/dev/null) || { log "synchro : noeud principal injoignable"; return 1; }
+  case "$st" in *"ct=running"*) ;; *) log "synchro : principal pas en marche ($st), passe"; return 0;; esac
+  t0=$(date +%s)
+  liberer_secours
+  src=$(DELAI=120 distant _snap-on) || { log "synchro : instantane impossible"; return 1; }
+  dst=/var/lib/lxc/$SECOURS_ID/rootfs
+  if ! pct mount "$SECOURS_ID" >/dev/null 2>>"$LOG"; then DELAI=60 distant _snap-off; log "synchro : montage du secours impossible"; return 1; fi
+  touch "$MARQUE"
+  # --delay-updates : les fichiers changes sont poses d'un coup a la fin ; une copie interrompue laisse l'ancien etat
+  RSYNC --delete-delay --delay-updates "root@$PRINCIPAL_SSH:$src/" "$dst/" >> "$LOG" 2>&1; rc=$?
+  sync; pct unmount "$SECOURS_ID" >/dev/null 2>>"$LOG"
+  DELAI=120 distant _snap-off
+  rm -f "$MARQUE"
+  if [ "$rc" = 0 ]; then
+    touch "$D/derniere-synchro-ok"; chmod 644 "$D/derniere-synchro-ok"
+    log "synchro OK en $(( $(date +%s) - t0 )) s"
+  else
+    log "synchro KO (rsync rc=$rc) apres $(( $(date +%s) - t0 )) s"; return 1
+  fi
+}
+age_synchro() {  # minutes depuis la derniere copie reussie
+  [ -e "$D/derniere-synchro-ok" ] || { echo inconnu; return; }
+  echo $(( ( $(date +%s) - $(stat -c %Y "$D/derniere-synchro-ok") ) / 60 ))
+}
+
+# ==================================================================================================
+# Bascule principal -> secours
+#   mode=propre  : noeud principal joignable -> arret du principal, copie finale, demarrage du secours (aucune perte)
+#   mode=urgence : noeud principal mort -> demarrage du secours sur la derniere copie
+# ==================================================================================================
+bascule() {  # $1 propre|urgence   $2 raison
+  local mode=$1 raison=$2 src dst rc t0; t0=$(date +%s)
+  log "=== BASCULE ($mode) : $raison"
+  quorum || { ecrire_etat 3 "bascule impossible : $SECOURS_NOEUD n'a pas le quorum"; return 1; }
+  [ "$(actif)" = "$PRINCIPAL_ID" ] || { log "bascule : actif=$(actif), rien a faire"; return 1; }
+  [ "$(ct_etat "$SECOURS_ID")" = stopped ] || { ecrire_etat 3 "bascule impossible : CT$SECOURS_ID n'est pas a l'arret"; return 1; }
+  if [ "$A_BLANC" = 1 ]; then log "A BLANC : bascule $mode non executee"; return 0; fi
+  liberer_secours
+  if [ "$mode" = propre ]; then
+    DELAI=200 distant _arret || { ecrire_etat 3 "bascule impossible : CT$PRINCIPAL_ID ne s'arrete pas"; return 1; }
+    log "principal arrete"
+    dst=/var/lib/lxc/$SECOURS_ID/rootfs
+    if src=$(DELAI=60 distant _mont-on) && pct mount "$SECOURS_ID" >/dev/null 2>>"$LOG"; then
+      RSYNC --delete "root@$PRINCIPAL_SSH:$src/" "$dst/" >> "$LOG" 2>&1; rc=$?
+      sync; pct unmount "$SECOURS_ID" >/dev/null 2>>"$LOG"
+    else rc=99; fi
+    DELAI=60 distant _mont-off
+    if [ "$rc" = 0 ]; then touch "$D/derniere-synchro-ok"; log "copie finale OK"
+    elif [ "${VOULUE:-0}" = 1 ]; then   # bascule demandee a la main : pas question de perdre des donnees, on annule
+      log "copie finale KO (rc=$rc) : bascule voulue annulee, le principal redemarre"; liberer_secours
+      DELAI=120 distant _demarre >> "$LOG" 2>&1; attendre_sonde 300; return 1
+    else log "copie finale KO (rc=$rc) : le secours part de la copie d'il y a $(age_synchro) min"; liberer_secours; fi
+  else
+    log "noeud principal mort : le secours part de la copie d'il y a $(age_synchro) min"
+  fi
+  poser_actif "$SECOURS_ID" || { ecrire_etat 3 "bascule impossible : ecriture de $P/actif refusee"; [ "$mode" = propre ] && distant _demarre >> "$LOG" 2>&1; return 1; }
+  demarrer_secours || log "CT$SECOURS_ID ne demarre pas"
+  if attendre_sonde 300; then
+    echo 0 > "$D/echecs"
+    ecrire_etat 2 "Hermes tourne sur le secours CT$SECOURS_ID ($SECOURS_NOEUD) depuis le $(date '+%d/%m %H:%M') : $raison"
+    log "=== BASCULE faite en $(( $(date +%s) - t0 )) s"
+    return 0
+  fi
+  log "le secours ne repond pas apres 5 min"
+  if [ "$mode" = propre ]; then   # le principal est intact : on y revient
+    arreter_ct "$SECOURS_ID"; poser_actif "$PRINCIPAL_ID"; DELAI=120 distant _demarre >> "$LOG" 2>&1
+    touch "$BLOCAGE"
+    if attendre_sonde 300; then ecrire_etat 3 "bascule ratee (le secours ne repond pas), Hermes est revenu sur le principal : $raison"
+    else ecrire_etat 4 "bascule ratee ET le principal ne repond pas non plus : $raison"; fi
+    return 1
+  fi
+  ecrire_etat 4 "le secours CT$SECOURS_ID a demarre mais Hermes ne repond pas : $raison"
+  return 1
+}
+
+# ==================================================================================================
+# Retour secours -> principal (manuel) : copie inverse, aucune perte
+# ==================================================================================================
+retour() {
+  [ "$MOI" = "$SECOURS_NOEUD" ] || mourir "le retour se lance sur $SECOURS_NOEUD"
+  exec 9>"$VERROU"; flock -w 900 9 || mourir "une autre operation tient le verrou"
+  local st src dst rc t0; t0=$(date +%s)
+  log "=== RETOUR vers le principal"
+  [ "$(actif)" = "$SECOURS_ID" ] || mourir "le principal a deja la main (actif=$(actif))"
+  quorum || mourir "pas de quorum"
+  st=$(DELAI=60 distant _statut) || mourir "noeud principal injoignable"
+  log "principal : $st"
+  case "$st" in *"quorum=oui"*) ;; *) mourir "le noeud principal n'a pas le quorum";; esac
+  case "$st" in *"ct=absent"*) mourir "CT$PRINCIPAL_ID introuvable sur $PRINCIPAL_NOEUD";; esac
+  [ "$A_BLANC" = 1 ] && { log "A BLANC : retour non execute"; echo "a blanc : controles bons"; return 0; }
+  DELAI=200 distant _arret || mourir "CT$PRINCIPAL_ID ne s'arrete pas"
+  DELAI=120 distant _surete >> "$LOG" 2>&1 || mourir "instantane de surete impossible, rien n'a ete modifie"
+  arreter_ct "$SECOURS_ID" || mourir "CT$SECOURS_ID ne s'arrete pas"
+  log "secours arrete"
+  src=/var/lib/lxc/$SECOURS_ID/rootfs
+  if pct mount "$SECOURS_ID" >/dev/null 2>>"$LOG" && dst=$(DELAI=60 distant _mont-on); then
+    RSYNC --delete "$src/" "root@$PRINCIPAL_SSH:$dst/" >> "$LOG" 2>&1; rc=$?
+  else rc=99; fi
+  DELAI=60 distant _mont-off; pct unmount "$SECOURS_ID" >/dev/null 2>>"$LOG"
+  if [ "$rc" != 0 ]; then
+    log "copie inverse KO (rc=$rc) : on reste sur le secours"
+    demarrer_secours; attendre_sonde 300
+    mourir "copie inverse KO (rc=$rc), Hermes est reste sur le secours"
+  fi
+  log "copie inverse OK"
+  poser_actif "$PRINCIPAL_ID" || { demarrer_secours; mourir "ecriture de $P/actif refusee, Hermes est reste sur le secours"; }
+  DELAI=120 distant _demarre >> "$LOG" 2>&1
+  if attendre_sonde 300; then
+    echo 0 > "$D/echecs"; touch "$D/derniere-synchro-ok"
+    ecrire_etat 0 "principal CT$PRINCIPAL_ID ($PRINCIPAL_NOEUD) OK, retour fait le $(date '+%d/%m %H:%M')"
+    log "=== RETOUR fait en $(( $(date +%s) - t0 )) s"; return 0
+  fi
+  log "le principal ne repond pas apres 5 min : on revient sur le secours"
+  DELAI=200 distant _arret; poser_actif "$SECOURS_ID"; demarrer_secours
+  if attendre_sonde 300; then ecrire_etat 2 "retour rate (le principal ne repond pas), Hermes est reste sur le secours CT$SECOURS_ID"
+  else ecrire_etat 4 "retour rate et le secours ne repond plus"; fi
+  return 1
+}
+
+# ==================================================================================================
+# Surveillance : sur le noeud du secours, chaque minute
+# ==================================================================================================
+surveille() {
+  touch "$D/battement"; chmod 644 "$D/battement"
+  exec 9>"$VERROU"
+  local tenu=1
+  # verrou pris par une bascule ou un retour : ne rien faire ; pris par une synchro : sonder quand meme
+  flock -n 9 || { [ -e "$MARQUE" ] || return 0; tenu=0; }
+  local a n st; a=$(actif); n=$(cat "$D/echecs" 2>/dev/null | tr -cd '0-9'); n=${n:-0}
+
+  # --- le secours a la main ---
+  if [ "$a" = "$SECOURS_ID" ]; then
+    if [ "$(ct_etat "$SECOURS_ID")" != running ]; then
+      log "le secours a la main mais CT$SECOURS_ID est arrete -> demarrage"; [ "$A_BLANC" = 1 ] || demarrer_secours
+    fi
+    if sonde; then
+      echo 0 > "$D/echecs"
+      case "$(cat "$D/etat" 2>/dev/null)" in 2) ;; *) ecrire_etat 2 "Hermes tourne sur le secours CT$SECOURS_ID ($SECOURS_NOEUD)";; esac
+    else
+      n=$((n+1)); echo "$n" > "$D/echecs"
+      [ "$n" -ge 3 ] && ecrire_etat 4 "le secours CT$SECOURS_ID a la main et Hermes ne repond pas depuis $n min"
+    fi
+    return 0
+  fi
+  [ "$a" = "$PRINCIPAL_ID" ] || { ecrire_etat 3 "$P/actif illisible ou inattendu ('$a')"; return 1; }
+
+  # --- le principal a la main ---
+  if sonde; then
+    echo 0 > "$D/echecs"; rm -f "$BLOCAGE"
+    if en_pause; then ecrire_etat 5 "principal OK ; bascule automatique en pause jusqu'a $(date -d "@$(cat "$P/pause")" '+%H:%M')"
+    else ecrire_etat 0 "principal CT$PRINCIPAL_ID ($PRINCIPAL_NOEUD) OK"; fi
+    return 0
+  fi
+  n=$((n+1)); echo "$n" > "$D/echecs"
+  log "sonde KO ($n)"
+  if en_pause; then ecrire_etat 5 "principal muet depuis $n min, bascule automatique en pause"; return 0; fi
+  [ "$n" -ge "$SEUIL_ALERTE" ] && [ "$n" -lt "$SEUIL_BASCULE" ] && \
+    ecrire_etat 1 "le principal CT$PRINCIPAL_ID ne repond plus depuis $n min (bascule automatique a $SEUIL_BASCULE)"
+  [ "$n" -ge "$SEUIL_BASCULE" ] || return 0
+  if [ -e "$BLOCAGE" ] && [ $(( $(date +%s) - $(stat -c %Y "$BLOCAGE") )) -lt 21600 ]; then
+    ecrire_etat 3 "principal muet depuis $n min ; la derniere bascule a echoue, pas de nouvel essai automatique avant 6 h ('hermes-ha reprise' pour l'autoriser)"; return 1
+  fi
+  quorum || { ecrire_etat 3 "principal muet depuis $n min ; pas de bascule : $SECOURS_NOEUD n'a pas le quorum"; return 1; }
+  [ "$tenu" = 1 ] || flock -w 900 9 || { log "verrou toujours pris par la synchro, bascule reportee d'une minute"; return 1; }
+
+  if [ "$SIMULER" = mort ]; then st=''; else st=$(DELAI=60 distant _statut 2>/dev/null); fi
+  if [ -n "$st" ]; then
+    # noeud principal joignable
+    case "$st" in
+      *"sonde_locale=ok"*)
+        if [ "$n" -lt $(( SEUIL_BASCULE * 2 )) ]; then
+          ecrire_etat 1 "le principal CT$PRINCIPAL_ID repond en local mais plus par le reseau depuis $n min (bascule automatique a $(( SEUIL_BASCULE * 2 )))"; return 0
+        fi;;
+      *"ct=absent"*)
+        ecrire_etat 3 "principal muet depuis $n min et CT$PRINCIPAL_ID introuvable sur $PRINCIPAL_NOEUD"; return 1;;
+    esac
+    local up; up=$(echo "$st" | sed -n 's/.*uptime=\([0-9]*\).*/\1/p')
+    if [ "${up:-99999}" -lt 600 ]; then
+      ecrire_etat 1 "le noeud $PRINCIPAL_NOEUD vient de redemarrer (${up} s), attente de CT$PRINCIPAL_ID"; return 0
+    fi
+    bascule propre "principal muet depuis $n min ($st)"
+    return $?
+  fi
+  # noeud principal injoignable en SSH : ne basculer que s'il est mort pour tout le monde
+  local raisons=''
+  if [ "$SIMULER" != mort ]; then
+    noeud_en_ligne "$PRINCIPAL_NOEUD" && raisons="$raisons corosync le voit en ligne ;"
+    ping -c 2 -W 2 "$PRINCIPAL_SSH" >/dev/null 2>&1 && raisons="$raisons il repond au ping ($PRINCIPAL_SSH) ;"
+    ping -c 2 -W 2 "$PRINCIPAL_ADMIN" >/dev/null 2>&1 && raisons="$raisons il repond au ping ($PRINCIPAL_ADMIN) ;"
+    arp_vivant && raisons="$raisons $IP_SERVICE repond encore en ARP ;"
+  fi
+  if [ -n "$raisons" ]; then
+    ecrire_etat 3 "principal muet depuis $n min, noeud injoignable en SSH mais pas mort :$raisons pas de bascule"; return 1
+  fi
+  bascule urgence "principal muet depuis $n min, noeud $PRINCIPAL_NOEUD hors ligne"
+}
+
+# ==================================================================================================
+bascule_voulue() {
+  [ "$MOI" = "$SECOURS_NOEUD" ] || mourir "la bascule se lance sur $SECOURS_NOEUD"
+  exec 9>"$VERROU"; flock -w 900 9 || mourir "une autre operation tient le verrou"
+  local st; st=$(DELAI=60 distant _statut) || mourir "noeud principal injoignable : la bascule voulue demande un principal joignable"
+  VOULUE=1 bascule propre "bascule demandee a la main"
+}
+essai() {  # demarre le secours sans reseau, controle Hermes en local, l'arrete ; la synchro suivante efface les traces
+  [ "$MOI" = "$SECOURS_NOEUD" ] || mourir "l'essai se lance sur $SECOURS_NOEUD"
+  exec 9>"$VERROU"; flock -w 300 9 || mourir "une autre operation tient le verrou"
+  [ "$(actif)" = "$PRINCIPAL_ID" ] || mourir "le secours a la main, pas d'essai"
+  [ "$(ct_etat "$SECOURS_ID")" = stopped ] || mourir "CT$SECOURS_ID n'est pas a l'arret"
+  local net ok=1 n=0
+  net=$(pct config "$SECOURS_ID" | awk '/^net0:/{print $2}')
+  liberer_secours
+  pct set "$SECOURS_ID" -net0 "$net,link_down=1" >/dev/null || mourir "impossible de couper le lien du secours"
+  mkdir -p /run/hermes-ha; touch /run/hermes-ha/essai
+  log "essai : demarrage du secours sans reseau"
+  if pct start "$SECOURS_ID" >> "$LOG" 2>&1 9>&-; then
+    while [ "$n" -lt 36 ]; do
+      if sonde_locale "$SECOURS_ID" "$SONDE_MOTIF_ESSAI" 20; then ok=0; break; fi
+      sleep 5; n=$((n+1))
+    done
+    echo "hostname : $(timeout 20 pct exec "$SECOURS_ID" -- hostname 2>/dev/null) ; $SERVICE : $(timeout 20 pct exec "$SECOURS_ID" -- systemctl is-active "$SERVICE" 2>/dev/null) ; unites en echec : $(timeout 20 pct exec "$SECOURS_ID" -- systemctl --failed --no-legend --plain 2>/dev/null | wc -l)"
+    echo "reponse locale : $(timeout 20 pct exec "$SECOURS_ID" -- curl -s -m 8 "http://127.0.0.1:$PORT$SONDE_CHEMIN" 2>/dev/null | tr -d '\n' | cut -c1-160)"
+  fi
+  arreter_ct "$SECOURS_ID"
+  rm -f /run/hermes-ha/essai
+  pct set "$SECOURS_ID" -net0 "$net" >/dev/null
+  if [ "$ok" = 0 ]; then log "essai OK"; echo "ESSAI OK : Hermes demarre sur le secours (lien coupe pendant l'essai, retabli)"
+  else log "essai KO"; echo "ESSAI KO : Hermes n'a pas repondu en local sur le secours"; fi
+  synchro      # le secours a ecrit sur son disque pendant l'essai : la synchro le remet a l'identique
+  return "$ok"
+}
+etat() {
+  local a; a=$(actif)
+  echo "actif (pmxcfs)   : CT${a:-?} $( [ "$a" = "$PRINCIPAL_ID" ] && echo "= principal ($PRINCIPAL_NOEUD)"; [ "$a" = "$SECOURS_ID" ] && echo "= SECOURS ($SECOURS_NOEUD)")"
+  echo "etat             : $(cat "$D/etat" 2>/dev/null) — $(cat "$D/message" 2>/dev/null)"
+  echo "echecs de sonde  : $(cat "$D/echecs" 2>/dev/null || echo 0) (alerte a $SEUIL_ALERTE, bascule a $SEUIL_BASCULE)"
+  [ "$MOI" = "$SECOURS_NOEUD" ] && echo "sonde maintenant : $(SIMULER='' sonde && echo OK || echo KO) (http://$IP_SERVICE:$PORT$SONDE_CHEMIN)"
+  echo "pause            : $(en_pause && echo "oui, jusqu'a $(date -d "@$(cat "$P/pause")" '+%d/%m %H:%M')" || echo non)"
+  echo "quorum ici       : $(quorum && echo oui || echo non)"
+  if [ "$MOI" = "$SECOURS_NOEUD" ]; then
+    echo "CT$SECOURS_ID (secours)  : $(ct_etat "$SECOURS_ID")"
+    echo "derniere synchro : il y a $(age_synchro) min"
+    echo "noeud principal  : $(DELAI=30 distant _statut 2>/dev/null || echo injoignable)"
+  else
+    echo "ici              : $(i_statut)"
+  fi
+  [ -e "$BLOCAGE" ] && echo "blocage          : bascule ratee le $(date -r "$BLOCAGE" '+%d/%m %H:%M') (levee : hermes-ha reprise)"
+  return 0
+}
+
+case "${1:-}" in
+  etat) etat;;
+  tic) if [ "$MOI" = "$SECOURS_NOEUD" ]; then surveille; elif [ "$MOI" = "$PRINCIPAL_NOEUD" ]; then garde; fi;;
+  synchro) synchro;;
+  bascule) bascule_voulue;;
+  retour) retour;;
+  essai) essai;;
+  pause) m=$(echo "${2:-}" | tr -cd '0-9'); [ -n "$m" ] || mourir "usage : hermes-ha pause <minutes>"
+         mkdir -p "$P"; echo $(( $(date +%s) + m*60 )) > "$P/pause" || mourir "ecriture refusee (quorum ?)"
+         log "pause de $m min"; echo "bascule automatique en pause pour $m min";;
+  reprise) rm -f "$P/pause" "$BLOCAGE"; log "reprise"; echo "bascule automatique reactivee";;
+  _statut) i_statut;;
+  _snap-on) i_snap_on;;
+  _snap-off) i_snap_off;;
+  _mont-on) i_mont_on;;
+  _mont-off) i_mont_off;;
+  _arret) i_arret;;
+  _demarre) i_demarre;;
+  _surete) i_surete;;
+  *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2;;
+esac
